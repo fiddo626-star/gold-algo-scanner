@@ -1,0 +1,33 @@
+name: Gold 1H Algo Scanner
+
+on:
+  schedule:
+    # Runs every hour at minute 5 (after the 1H candle closes)
+    - cron: "5 * * * *"
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Send test message to Discord even if no signal?"
+        required: false
+        default: "false"
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Gold Scanner
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TEST_ALERT: ${{ github.event.inputs.test_alert || 'false' }}
+        run: python gold_scanner.py
