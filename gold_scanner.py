@@ -1,11 +1,12 @@
 import os
 import sys
-import requests
+from datetime import datetime, timezone
 import pandas as pd
-import yfinance as yf
+import requests
 
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
-SYMBOL = "GC=F"  # COMEX Gold Futures (free 1H data)
+API_KEY = os.getenv("TWELVEDATA_API_KEY")
+SYMBOL = "XAU/USD"
 TIMEFRAME = "1h"
 ATR_MULTIPLIER = 1.5
 RR_RATIO = 2.0
@@ -21,7 +22,7 @@ def send_discord_alert(title, description, color):
                 "title": title,
                 "description": description,
                 "color": color,
-                "footer": {"text": "Gold 1H Algo Scanner • Pin Bar + EMA 50/200"},
+                "footer": {"text": "XAU/USD 1H Live Scanner • Pin Bar + EMA 50/200"},
             }
         ]
     }
@@ -31,10 +32,31 @@ def send_discord_alert(title, description, color):
 
 
 def fetch_data():
-    df = yf.download(SYMBOL, period="60d", interval=TIMEFRAME, progress=False)
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    df.dropna(inplace=True)
+    if not API_KEY:
+        print("Error: TWELVEDATA_API_KEY is not set.")
+        sys.exit(1)
+    url = "https://api.twelvedata.com/time_series"
+    params = {
+        "symbol": SYMBOL,
+        "interval": TIMEFRAME,
+        "outputsize": 250,
+        "timezone": "UTC",
+        "apikey": API_KEY,
+    }
+    res = requests.get(url, params=params, timeout=15)
+    res.raise_for_status()
+    data = res.json()
+
+    if "values" not in data:
+        print(f"API Error: {data}")
+        sys.exit(1)
+
+    df = pd.DataFrame(data["values"])
+    df["datetime"] = pd.to_datetime(df["datetime"], utc=True)
+    for col in ["open", "high", "low", "close"]:
+        df[col] = df[col].astype(float)
+    df.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close"}, inplace=True)
+    df = df.sort_values("datetime").reset_index(drop=True)
     return df
 
 
@@ -50,86 +72,77 @@ def compute_indicators(df):
     return df
 
 
-def check_signal(df):
-    # Index -2 = last fully closed 1H candle (avoids repainting)
-    c = df.iloc[-2]
-    candle_time = df.index[-2]
+def get_last_closed_index(df):
+    now_utc = datetime.now(timezone.utc)
+    last_open = df.iloc[-1]["datetime"].to_pydatetime()
+    # If the latest bar opened less than 60 mins ago, it is still forming
+    idx = len(df) - 2 if (now_utc - last_open).total_seconds() < 3600 else len(df) - 1
+    bar_open = df.iloc[idx]["datetime"].to_pydatetime()
+    age_seconds = (now_utc - bar_open).total_seconds()
+    return idx, age_seconds
 
+
+def check_signal(df):
+    idx, age_seconds = get_last_closed_index(df)
+    # Ignore stale candles older than 2.5 hours from open (90 mins after close)
+    if age_seconds > 9000:
+        print(f"Skipping stale candle (age {age_seconds/60:.0f} mins).")
+        return None, df.iloc[idx]
+
+    c = df.iloc[idx]
     candle_range = c["High"] - c["Low"]
     if candle_range == 0 or pd.isna(c["ATR"]):
-        return None
+        return None, c
 
     body = abs(c["Close"] - c["Open"])
     upper_wick = c["High"] - max(c["Open"], c["Close"])
     lower_wick = min(c["Open"], c["Close"]) - c["Low"]
 
-    # Pin Bar rules from strategy
     small_body = body < (0.33 * candle_range)
     bullish_pin = small_body and (lower_wick >= 2 * body) and (upper_wick < body)
     bearish_pin = small_body and (upper_wick >= 2 * body) and (lower_wick < body)
 
-    # Trend filter rules
     uptrend = (c["EMA50"] > c["EMA200"]) and (c["Close"] > c["EMA50"])
     downtrend = (c["EMA50"] < c["EMA200"]) and (c["Close"] < c["EMA50"])
 
     entry = float(c["Close"])
     atr = float(c["ATR"])
+    bar_time = str(c["datetime"])
 
     if bullish_pin and uptrend:
         sl = float(c["Low"]) - (ATR_MULTIPLIER * atr)
-        risk = entry - sl
-        tp = entry + (RR_RATIO * risk)
-        return {
-            "side": "BUY",
-            "time": str(candle_time),
-            "entry": entry,
-            "sl": sl,
-            "tp": tp,
-            "atr": atr,
-            "ema50": float(c["EMA50"]),
-            "ema200": float(c["EMA200"]),
-        }
+        tp = entry + (RR_RATIO * (entry - sl))
+        return {"side": "BUY", "time": bar_time, "entry": entry, "sl": sl, "tp": tp, "atr": atr, "ema50": float(c["EMA50"]), "ema200": float(c["EMA200"])}, c
 
     if bearish_pin and downtrend:
         sl = float(c["High"]) + (ATR_MULTIPLIER * atr)
-        risk = sl - entry
-        tp = entry - (RR_RATIO * risk)
-        return {
-            "side": "SELL",
-            "time": str(candle_time),
-            "entry": entry,
-            "sl": sl,
-            "tp": tp,
-            "atr": atr,
-            "ema50": float(c["EMA50"]),
-            "ema200": float(c["EMA200"]),
-        }
+        tp = entry - (RR_RATIO * (sl - entry))
+        return {"side": "SELL", "time": bar_time, "entry": entry, "sl": sl, "tp": tp, "atr": atr, "ema50": float(c["EMA50"]), "ema200": float(c["EMA200"])}, c
 
-    return None
+    return None, c
 
 
 def main():
     df = fetch_data()
     df = compute_indicators(df)
-    signal = check_signal(df)
+    signal, last_closed = check_signal(df)
 
     if signal:
-        color = 3066993 if signal["side"] == "BUY" else 15158332  # Green or Red
-        title = f"GOLD ({SYMBOL}) — {signal['side']} SIGNAL"
+        color = 3066993 if signal["side"] == "BUY" else 15158332
+        title = f"{SYMBOL} — {signal['side']} SIGNAL"
         desc = (
-            f"**Closed Candle (UTC):** {signal['time']}\n"
+            f"**Candle Open (UTC):** {signal['time']}\n"
             f"**Entry:** {signal['entry']:.2f}\n"
             f"**Stop Loss (1.5x ATR):** {signal['sl']:.2f}\n"
             f"**Take Profit (2:1 R:R):** {signal['tp']:.2f}\n"
             f"**ATR(14):** {signal['atr']:.2f} | **EMA50:** {signal['ema50']:.2f} | **EMA200:** {signal['ema200']:.2f}\n\n"
-            f"*Rule reminder: Close trade manually after 50 candles (~2 days) if neither SL nor TP hits.*"
+            f"*Rule reminder: Close after 50 candles (~2 days) if neither SL nor TP hits.*"
         )
         send_discord_alert(title, desc, color)
-    elif os.getenv("TEST_ALERT") == "true":
-        last_close = float(df.iloc[-2]["Close"])
+    elif os.getenv("TEST_ALERT", "").strip().lower() == "true":
         send_discord_alert(
-            "Gold Scanner Test OK",
-            f"Scanner is active. Last closed {SYMBOL} 1H price: **{last_close:.2f}**. No Pin Bar signal on this candle.",
+            "XAU/USD Live Scanner Test OK",
+            f"Last closed **XAU/USD** 1H close: **{float(last_closed['Close']):.2f}** (UTC: `{last_closed['datetime']}`).\nNo Pin Bar signal on this candle.",
             3447003,
         )
     else:
