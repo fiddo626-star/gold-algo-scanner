@@ -29,5 +29,6 @@ jobs:
       - name: Run Gold Scanner
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
           TEST_ALERT: ${{ github.event.inputs.test_alert || 'false' }}
         run: python gold_scanner.py
