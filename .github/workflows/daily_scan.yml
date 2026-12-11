@@ -3,7 +3,7 @@ name: Daily Forex & Oil Scanner
 on:
   schedule:
     # Runs Tue-Sat at 00:15 UTC (right after Mon-Fri daily candles close)
-    - cron: "15 0 * * 2-6"
+        - cron: "37 2 * * 2-6"
   workflow_dispatch:
     inputs:
       test_alert:
