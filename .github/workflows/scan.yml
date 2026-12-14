@@ -1,9 +1,6 @@
 name: Gold 1H Algo Scanner
 
 on:
-  schedule:
-    # Runs every hour at minute 5 (after the 1H candle closes)
-    - cron: "5 * * * *"
   workflow_dispatch:
     inputs:
       test_alert:
